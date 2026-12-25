@@ -49,22 +49,21 @@ struct BluetoothHIDConnectionState {
     /// absolute pointer subscribed, then relative mouse, then keyboard, breaking
     /// ties by most recent subscription (so an Apple Watch never steals input from
     /// an active iPhone).
-    func preferredInputHost(matching savedHost: UUID? = nil) -> UUID? {
-        let activeHosts = Array(sessions.keys)
+    func preferredInputHost(excluding excludedHosts: Set<UUID> = []) -> UUID? {
+        let activeHosts = sessions.keys.filter { !excludedHosts.contains($0) }
         guard !activeHosts.isEmpty else { return nil }
         return activeHosts.max { lhs, rhs in
-            rank(lhs, savedHost: savedHost) < rank(rhs, savedHost: savedHost)
+            rank(lhs) < rank(rhs)
         }
     }
 
-    private func rank(_ host: UUID, savedHost: UUID?) -> (Int, Int, Int, Int, Int) {
+    private func rank(_ host: UUID) -> (Int, Int, Int, Int) {
         let reports = subscribedReports(for: host)
         let hasAbsolute = reports.contains(.absolutePointer) ? 1 : 0
         let hasRelative = reports.contains(.relativeMouse) ? 1 : 0
         let hasKeyboard = reports.contains(.keyboard) ? 1 : 0
-        let matchesSaved = (savedHost != nil && host == savedHost) ? 1 : 0
         let recency = hostOrder.firstIndex(of: host) ?? -1
-        return (hasAbsolute, hasRelative, hasKeyboard, matchesSaved, recency)
+        return (hasAbsolute, hasRelative, hasKeyboard, recency)
     }
 
     mutating func subscribe(_ channel: Channel, host: UUID) {
@@ -233,10 +232,9 @@ struct BluetoothHIDReconnectTracker {
             if !newTargets.contains(host) {
                 switch phase {
                 case .connecting(let attempt), .established(let attempt):
-                    if !activeSessions.contains(host) {
-                        phases[host] = .cancelling(attempt: attempt, retryDesired: false)
-                        toCancel.append(host)
-                    }
+                    // Release only our outbound wake link; inbound HID can stay subscribed.
+                    phases[host] = .cancelling(attempt: attempt, retryDesired: false)
+                    toCancel.append(host)
                 case .cancelling(let attempt, _):
                     phases[host] = .cancelling(attempt: attempt, retryDesired: false)
                 case .backoff:
@@ -392,5 +390,111 @@ struct BluetoothHIDReconnectTracker {
     mutating func resetForCentralPowerOff() {
         phases.removeAll()
         attemptsUsed.removeAll()
+    }
+}
+
+/// Per-mirrored-device BLE host bindings and mismatch detection so switching
+/// between an iPhone and an iPad does not auto-reconnect or leak input to the
+/// wrong device.
+struct BluetoothHIDHostRegistry {
+    struct Selection: Equatable {
+        let selected: UUID?
+        let mismatched: UUID?
+        let dismissed: UUID?
+    }
+
+    private(set) var mirroredDeviceID: String?
+    private(set) var mirroredDeviceName: String?
+    private(set) var hostsByDevice: [String: UUID]
+    private(set) var legacyHostID: UUID?
+    private(set) var hostNames: [UUID: String] = [:]
+    private(set) var dismissedHosts: Set<UUID> = []
+
+    init(hostsByDevice: [String: UUID] = [:], legacyHostID: UUID? = nil) {
+        self.hostsByDevice = hostsByDevice
+        self.legacyHostID = legacyHostID
+    }
+
+    var expectedHostID: UUID? {
+        mirroredDeviceID.flatMap { hostsByDevice[$0] }
+    }
+
+    mutating func setMirroredDevice(id: String?, name: String?, activeHosts: Set<UUID> = []) {
+        let normalizedID = id?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextID = normalizedID?.isEmpty == true ? nil : normalizedID
+        let nextName = normalizedName?.isEmpty == true ? nil : normalizedName
+        if nextID != mirroredDeviceID {
+            // An unbound BLE session that predates this mirror needs explicit confirmation.
+            dismissedHosts = activeHosts.subtracting(hostsByDevice.values)
+        }
+        mirroredDeviceID = nextID
+        mirroredDeviceName = nextName
+    }
+
+    mutating func setHostName(_ name: String?, for host: UUID) {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            hostNames[host] = trimmed
+        }
+    }
+
+    func hostName(for host: UUID) -> String? {
+        hostNames[host]
+    }
+
+    mutating func noteHostUnsubscribed(_ host: UUID) {
+        dismissedHosts.remove(host)
+    }
+
+    func selectInputHost(in connections: BluetoothHIDConnectionState) -> Selection {
+        let none = Selection(selected: nil, mismatched: nil, dismissed: nil)
+        guard mirroredDeviceID != nil || mirroredDeviceName != nil else { return none }
+        if let expected = expectedHostID {
+            if connections.sessions[expected] != nil {
+                return Selection(selected: expected, mismatched: nil, dismissed: nil)
+            }
+            // Never fall back to a different keyboard or pointer while reconnecting.
+            return Selection(selected: nil, mismatched: connections.preferredInputHost(), dismissed: nil)
+        }
+
+        // GAP names are often generic and cannot identify an AirPlay sender.
+        let bound = Set(hostsByDevice.values)
+        var paused = dismissedHosts
+        if let legacyHostID { paused.insert(legacyHostID) }
+        if let host = connections.preferredInputHost(excluding: bound.union(paused)) {
+            return Selection(selected: host, mismatched: nil, dismissed: nil)
+        }
+        if let host = connections.preferredInputHost(excluding: bound) {
+            return Selection(selected: nil, mismatched: nil, dismissed: host)
+        }
+        return Selection(selected: nil, mismatched: connections.preferredInputHost(), dismissed: nil)
+    }
+
+    mutating func noteInputSubscription(host: UUID, reports: Set<HIDReportID>) -> Bool {
+        guard reports.contains(.absolutePointer) || reports.contains(.relativeMouse),
+              host != legacyHostID, !dismissedHosts.contains(host)
+        else { return false }
+        return bindHostToCurrentDevice(host)
+    }
+
+    mutating func bindHostToCurrentDevice(_ host: UUID) -> Bool {
+        guard let mirroredDeviceID, expectedHostID == nil, !hostsByDevice.values.contains(host) else {
+            return false
+        }
+        dismissedHosts.remove(host)
+        hostsByDevice[mirroredDeviceID] = host
+        if legacyHostID == host { legacyHostID = nil }
+        return true
+    }
+
+    /// Only remove TinyMirror's mapping, never another device's binding or the OS bond.
+    mutating func forgetCurrentHost(activeHosts: Set<UUID>) -> Bool {
+        guard let mirroredDeviceID, let host = hostsByDevice.removeValue(forKey: mirroredDeviceID) else {
+            return false
+        }
+        if legacyHostID == host { legacyHostID = nil }
+        dismissedHosts = activeHosts.subtracting(hostsByDevice.values)
+        return true
     }
 }

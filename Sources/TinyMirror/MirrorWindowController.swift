@@ -20,7 +20,10 @@ final class MirrorWindowController: NSWindowController, NSWindowDelegate {
 
     var onToggleBluetoothControl: ((Bool) -> Void)?
     var onReconnectBluetooth: (() -> Void)?
+    var onForgetBluetoothHost: (() -> Void)?
+    var onUseConnectedBluetoothHost: (() -> Void)?
     var onSendHomeButton: (() -> Void)?
+    var onWindowDidHide: (() -> Void)?
     var hasSavedPairedHost: (() -> Bool)?
 
     private let waitingView = NSBox()
@@ -56,6 +59,8 @@ final class MirrorWindowController: NSWindowController, NSWindowDelegate {
         window.hasShadow = true
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
+        window.canHide = false
         window.collectionBehavior = [.fullScreenPrimary]
         super.init(window: window)
         window.delegate = self
@@ -128,6 +133,12 @@ final class MirrorWindowController: NSWindowController, NSWindowDelegate {
         pairingPopoverController.onReconnect = { [weak self] in
             self?.onReconnectBluetooth?()
         }
+        pairingPopoverController.onForget = { [weak self] in
+            self?.onForgetBluetoothHost?()
+        }
+        pairingPopoverController.onUseConnectedDevice = { [weak self] in
+            self?.onUseConnectedBluetoothHost?()
+        }
         pairingPopoverController.onTurnOff = { [weak self] in
             guard let self else { return }
             self.cancelPairingGuideTimer()
@@ -146,10 +157,12 @@ final class MirrorWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Bluetooth Control Top Bar & Pairing Popover
 
     func setBluetoothStatus(_ status: BluetoothHIDStatus) {
+        let wasReady = bluetoothStatus.isConnected && bluetoothStatus.pointerReady
+        let isReady = status.isConnected && status.pointerReady
         bluetoothStatus = status
         frameView.topBar.updateBluetoothStatus(status)
         pairingPopoverController.update(status: status)
-        if !status.isEnabled || (status.isConnected && status.pointerReady) {
+        if !status.isEnabled || (!wasReady && isReady) {
             cancelPairingGuideTimer()
             if pairingPopover.isShown {
                 pairingPopover.performClose(nil)
@@ -177,14 +190,7 @@ final class MirrorWindowController: NSWindowController, NSWindowDelegate {
             return
         }
 
-        if bluetoothStatus.isConnected && bluetoothStatus.pointerReady {
-            cancelPairingGuideTimer()
-            pairingPopover.performClose(nil)
-            onToggleBluetoothControl?(false)
-            return
-        }
-
-        // Enabled but waiting to pair, reconnecting, or missing AssistiveTouch.
+        // Show live status, connected device name, switch/forget, and turn-off controls.
         if pairingPopover.isShown {
             pairingPopover.performClose(nil)
         } else {
@@ -303,6 +309,7 @@ final class MirrorWindowController: NSWindowController, NSWindowDelegate {
         cancelPairingGuideTimer()
         pairingPopover.performClose(nil)
         videoView.resetPointer()
+        onWindowDidHide?()
     }
 
     var isAlwaysOnTop = false {
@@ -482,5 +489,6 @@ final class MirrorWindowController: NSWindowController, NSWindowDelegate {
             return
         }
         window.orderOut(nil)
+        onWindowDidHide?()
     }
 }

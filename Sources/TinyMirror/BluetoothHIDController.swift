@@ -6,6 +6,8 @@ struct BluetoothHIDStatus: Equatable {
     let isEnabled: Bool
     let isConnected: Bool
     let isReconnecting: Bool
+    let isConnectedToOtherDevice: Bool
+    let ignoredDeviceName: String?
     let pointerReady: Bool
     let absolutePointerReady: Bool
     let relativePointerReady: Bool
@@ -14,13 +16,21 @@ struct BluetoothHIDStatus: Equatable {
     let canReconnectPairedHost: Bool
     let advertisedName: String
     let macBluetoothName: String?
+    let connectedDeviceName: String?
+    let mirroredDeviceName: String?
     let message: String?
 
-    static func disabled(advertisedName: String = "TinyMirror", macBluetoothName: String? = nil) -> BluetoothHIDStatus {
+    static func disabled(
+        advertisedName: String = "TinyMirror",
+        macBluetoothName: String? = nil,
+        mirroredDeviceName: String? = nil
+    ) -> BluetoothHIDStatus {
         BluetoothHIDStatus(
             isEnabled: false,
             isConnected: false,
             isReconnecting: false,
+            isConnectedToOtherDevice: false,
+            ignoredDeviceName: nil,
             pointerReady: false,
             absolutePointerReady: false,
             relativePointerReady: false,
@@ -29,6 +39,8 @@ struct BluetoothHIDStatus: Equatable {
             canReconnectPairedHost: false,
             advertisedName: advertisedName,
             macBluetoothName: macBluetoothName,
+            connectedDeviceName: nil,
+            mirroredDeviceName: mirroredDeviceName,
             message: nil)
     }
 }
@@ -75,7 +87,7 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
     private var reconnectTracker = BluetoothHIDReconnectTracker()
     private var reconnectingPeripherals: [UUID: CBPeripheral] = [:]
     private var lastErrorMessage: String?
-    private var savedHostID: UUID?
+    private var hostRegistry = BluetoothHIDHostRegistry()
     private var controllerBluetoothName: String?
     private var controllerNameRequested = false
 
@@ -84,16 +96,25 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
     private var lastAbsolutePosition: (x: UInt16, y: UInt16)?
     private let reportStep: TimeInterval = 0.03
 
-    private let loadSavedHost: () -> UUID?
-    private let saveHost: (UUID?) -> Void
+    private let loadSavedHostsByDevice: () -> [String: UUID]
+    private let saveHostsByDevice: ([String: UUID]) -> Void
+    private let loadLegacySavedHost: () -> UUID?
+    private let saveLegacyHost: (UUID?) -> Void
 
     init(
-        loadSavedHost: @escaping () -> UUID? = { Settings.lastBluetoothHostID },
-        saveHost: @escaping (UUID?) -> Void = { Settings.lastBluetoothHostID = $0 }
+        loadSavedHostsByDevice: @escaping () -> [String: UUID] = { Settings.bluetoothHostsByDeviceID },
+        saveHostsByDevice: @escaping ([String: UUID]) -> Void = { Settings.bluetoothHostsByDeviceID = $0 },
+        loadLegacySavedHost: @escaping () -> UUID? = { Settings.lastBluetoothHostID },
+        saveLegacyHost: @escaping (UUID?) -> Void = { Settings.lastBluetoothHostID = $0 }
     ) {
-        self.loadSavedHost = loadSavedHost
-        self.saveHost = saveHost
+        self.loadSavedHostsByDevice = loadSavedHostsByDevice
+        self.saveHostsByDevice = saveHostsByDevice
+        self.loadLegacySavedHost = loadLegacySavedHost
+        self.saveLegacyHost = saveLegacyHost
         super.init()
+        hostRegistry = BluetoothHIDHostRegistry(
+            hostsByDevice: loadSavedHostsByDevice(),
+            legacyHostID: loadLegacySavedHost())
     }
 
     var isEnabled: Bool {
@@ -101,7 +122,7 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
     }
 
     var hasSavedPairedHost: Bool {
-        loadSavedHost() != nil
+        bluetoothQueue.sync { hostRegistry.expectedHostID != nil }
     }
 
     var currentStatus: BluetoothHIDStatus {
@@ -110,17 +131,30 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
 
     // MARK: - Lifecycle
 
+    func setMirroredDevice(id: String?, name: String?) {
+        releaseButtonsSync()
+        bluetoothQueue.async {
+            let previousID = self.hostRegistry.mirroredDeviceID
+            let previousName = self.hostRegistry.mirroredDeviceName
+            self.hostRegistry.setMirroredDevice(id: id, name: name, activeHosts: Set(self.connections.sessions.keys))
+            guard self.hostRegistry.mirroredDeviceID != previousID
+                    || self.hostRegistry.mirroredDeviceName != previousName
+            else { return }
+            self.resolveActiveHostNamesOnQueue()
+            self.updateReconnectTargetsOnQueue(resetExhausted: true)
+            self.publishStatusOnQueue()
+        }
+    }
+
     func start() {
         bluetoothQueue.async {
             guard !self.enabled else { return }
             self.enabled = true
             self.lastErrorMessage = nil
-            self.savedHostID = self.loadSavedHost()
+            self.reloadPersistedHostsOnQueue()
             self.resolveControllerNameIfNeededOnQueue()
             self.applyCoreBluetoothLifecycleOnQueue()
-            if let saved = self.savedHostID {
-                self.updateReconnectTargetsOnQueue([saved], resetExhausted: true)
-            }
+            self.updateReconnectTargetsOnQueue(resetExhausted: true)
             self.publishStatusOnQueue()
         }
     }
@@ -168,18 +202,36 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
             self.systemSleeping = false
             guard self.enabled else { return }
             self.applyCoreBluetoothLifecycleOnQueue()
-            if let saved = self.savedHostID {
-                self.updateReconnectTargetsOnQueue([saved], resetExhausted: true)
-            }
+            self.updateReconnectTargetsOnQueue(resetExhausted: true)
             self.publishStatusOnQueue()
         }
     }
 
     func reconnectPairedHost() {
         bluetoothQueue.async {
-            guard self.enabled, !self.systemSleeping, let saved = self.savedHostID else { return }
+            guard self.enabled, !self.systemSleeping, self.hostRegistry.expectedHostID != nil else { return }
             self.lastErrorMessage = nil
-            self.updateReconnectTargetsOnQueue([saved], resetExhausted: true)
+            self.updateReconnectTargetsOnQueue(resetExhausted: true)
+            self.publishStatusOnQueue()
+        }
+    }
+
+    func forgetCurrentHost() {
+        releaseButtonsSync()
+        bluetoothQueue.async {
+            guard self.hostRegistry.forgetCurrentHost(activeHosts: Set(self.connections.sessions.keys)) else { return }
+            self.persistHostsOnQueue()
+            self.lastErrorMessage = nil
+            self.publishStatusOnQueue()
+        }
+    }
+
+    func useConnectedHostForCurrentDevice() {
+        releaseButtonsSync()
+        bluetoothQueue.async {
+            let selection = self.hostRegistry.selectInputHost(in: self.connections)
+            guard let host = selection.dismissed, self.hostRegistry.bindHostToCurrentDevice(host) else { return }
+            self.persistHostsOnQueue()
             self.publishStatusOnQueue()
         }
     }
@@ -379,7 +431,7 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
     private func activeInputRoute(for report: HIDReportID) -> (host: UUID, session: UUID)? {
         bluetoothQueue.sync {
             guard manager?.state == .poweredOn, published,
-                  let host = connections.preferredInputHost(matching: savedHostID),
+                  let host = hostRegistry.selectInputHost(in: connections).selected,
                   let session = connections.sessions[host],
                   connections.isReady(report: report, host: host, session: session)
             else { return nil }
@@ -483,6 +535,48 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
                 _ = reconnectTracker.handleTermination(host: host, hasActiveSession: false)
             }
         }
+    }
+
+    private func reloadPersistedHostsOnQueue() {
+        let currentID = hostRegistry.mirroredDeviceID
+        let currentName = hostRegistry.mirroredDeviceName
+        let cachedNames = hostRegistry.hostNames
+        hostRegistry = BluetoothHIDHostRegistry(
+            hostsByDevice: loadSavedHostsByDevice(),
+            legacyHostID: loadLegacySavedHost())
+        hostRegistry.setMirroredDevice(id: currentID, name: currentName)
+        for (host, name) in cachedNames {
+            hostRegistry.setHostName(name, for: host)
+        }
+    }
+
+    private func persistHostsOnQueue() {
+        saveHostsByDevice(hostRegistry.hostsByDevice)
+        saveLegacyHost(hostRegistry.legacyHostID)
+        updateReconnectTargetsOnQueue(resetExhausted: true)
+    }
+
+    private func resolveHostNameOnQueue(for host: UUID) -> String? {
+        if let cached = hostRegistry.hostName(for: host) {
+            return cached
+        }
+        guard let centralManager, centralManager.state == .poweredOn else { return nil }
+        let name = centralManager.retrievePeripherals(withIdentifiers: [host]).first?.name
+        hostRegistry.setHostName(name, for: host)
+        return hostRegistry.hostName(for: host)
+    }
+
+    private func resolveActiveHostNamesOnQueue() {
+        for host in connections.sessions.keys {
+            _ = resolveHostNameOnQueue(for: host)
+        }
+    }
+
+    private func displayNameOnQueue(for host: UUID) -> String {
+        if let name = resolveHostNameOnQueue(for: host) {
+            return name
+        }
+        return String(host.uuidString.prefix(8))
     }
 
     private func resolveControllerNameIfNeededOnQueue() {
@@ -734,12 +828,10 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
         NSLog("[TinyMirror BLE] subscribe %@ channel=%@ from %@", characteristic.uuid.uuidString, String(describing: channel), central.identifier.uuidString)
         if channel.isInput {
             reconnectTracker.noteSessionEstablished(central.identifier)
-            // Persist iPhone host UUID once pointer or keyboard reports subscribe so
-            // future sessions can wake it automatically via CBCentralManager.
+            _ = resolveHostNameOnQueue(for: central.identifier)
             let reports = connections.subscribedReports(for: central.identifier)
-            if reports.contains(.absolutePointer) || savedHostID == nil {
-                savedHostID = central.identifier
-                saveHost(central.identifier)
+            if hostRegistry.noteInputSubscription(host: central.identifier, reports: reports) {
+                persistHostsOnQueue()
             }
             advertiseOnQueue()
             publishStatusOnQueue()
@@ -759,6 +851,12 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
         if connections.subscriptions[central.identifier] == nil {
             centrals[central.identifier] = nil
         }
+        if channel.isInput, connections.sessions[central.identifier] == nil {
+            hostRegistry.noteHostUnsubscribed(central.identifier)
+            if central.identifier == hostRegistry.expectedHostID {
+                updateReconnectTargetsOnQueue(resetExhausted: false)
+            }
+        }
         advertiseOnQueue()
         drainOnQueue()
         publishStatusOnQueue()
@@ -774,6 +872,7 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         guard central === centralManager else { return }
         if central.state == .poweredOn {
+            resolveActiveHostNamesOnQueue()
             attemptReconnectionsOnQueue()
         } else {
             reconnectTracker.resetForCentralPowerOff()
@@ -797,7 +896,9 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
         handleCentralTerminationOnQueue(for: peripheral.identifier)
     }
 
-    private func updateReconnectTargetsOnQueue(_ hosts: Set<UUID>, resetExhausted: Bool) {
+    private func updateReconnectTargetsOnQueue(resetExhausted: Bool) {
+        guard enabled, !systemSleeping else { return }
+        let hosts = hostRegistry.expectedHostID.map { Set([$0]) } ?? []
         let activeSessions = Set(connections.sessions.keys)
         let toCancel = reconnectTracker.updateTargets(
             hosts, activeSessions: activeSessions, resetExhausted: resetExhausted)
@@ -935,18 +1036,23 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
         isEnabled: Bool,
         isConnected: Bool = false,
         isReconnecting: Bool = false,
+        isConnectedToOtherDevice: Bool = false,
+        ignoredDeviceName: String? = nil,
         pointerReady: Bool = false,
         absolutePointerReady: Bool = false,
         relativePointerReady: Bool = false,
         keyboardReady: Bool = false,
         consumerReady: Bool = false,
         canReconnectPairedHost: Bool = false,
+        connectedDeviceName: String? = nil,
         message: String?
     ) -> BluetoothHIDStatus {
         BluetoothHIDStatus(
             isEnabled: isEnabled,
             isConnected: isConnected,
             isReconnecting: isReconnecting,
+            isConnectedToOtherDevice: isConnectedToOtherDevice,
+            ignoredDeviceName: ignoredDeviceName,
             pointerReady: pointerReady,
             absolutePointerReady: absolutePointerReady,
             relativePointerReady: relativePointerReady,
@@ -955,10 +1061,13 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
             canReconnectPairedHost: canReconnectPairedHost,
             advertisedName: localName,
             macBluetoothName: controllerBluetoothName,
+            connectedDeviceName: connectedDeviceName,
+            mirroredDeviceName: hostRegistry.mirroredDeviceName,
             message: message)
     }
 
     private func snapshotStatusOnQueue() -> BluetoothHIDStatus {
+        let canReconnect = hostRegistry.expectedHostID != nil
         guard enabled else {
             return makeStatusOnQueue(isEnabled: false, message: nil)
         }
@@ -966,7 +1075,7 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
             return makeStatusOnQueue(isEnabled: true, message: nil)
         }
         if let errorMessage = lastErrorMessage {
-            return makeStatusOnQueue(isEnabled: true, canReconnectPairedHost: savedHostID != nil, message: errorMessage)
+            return makeStatusOnQueue(isEnabled: true, canReconnectPairedHost: canReconnect, message: errorMessage)
         }
         guard let manager else {
             return makeStatusOnQueue(
@@ -1000,20 +1109,28 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
                 message: String(localized: "Starting Bluetooth control…", bundle: .appLocalization))
         }
 
-        if let host = connections.preferredInputHost(matching: savedHostID) {
+        let selection = hostRegistry.selectInputHost(in: connections)
+        if let host = selection.selected {
             let reports = connections.subscribedReports(for: host)
             let absReady = reports.contains(.absolutePointer)
             let relReady = reports.contains(.relativeMouse)
             let kbReady = reports.contains(.keyboard)
             let consReady = reports.contains(.consumer)
             let ptrReady = absReady || relReady
+            let hostName = displayNameOnQueue(for: host)
             let message: String
             if ptrReady && kbReady {
-                message = String(localized: "Bluetooth control connected", bundle: .appLocalization)
+                message = String.localizedStringWithFormat(
+                    String(localized: "Connected to “%@”", bundle: .appLocalization),
+                    hostName)
             } else if ptrReady {
-                message = String(localized: "Bluetooth pointer connected", bundle: .appLocalization)
+                message = String.localizedStringWithFormat(
+                    String(localized: "Pointer connected to “%@”", bundle: .appLocalization),
+                    hostName)
             } else {
-                message = String(localized: "Connected — enable AssistiveTouch on iPhone for pointer", bundle: .appLocalization)
+                message = String.localizedStringWithFormat(
+                    String(localized: "Connected to “%@” — enable AssistiveTouch for pointer", bundle: .appLocalization),
+                    hostName)
             }
             return makeStatusOnQueue(
                 isEnabled: true,
@@ -1023,26 +1140,56 @@ final class BluetoothHIDController: NSObject, CBPeripheralManagerDelegate, CBCen
                 relativePointerReady: relReady,
                 keyboardReady: kbReady,
                 consumerReady: consReady,
+                canReconnectPairedHost: canReconnect,
+                connectedDeviceName: hostName,
                 message: message)
         }
 
         let isReconnecting = !reconnectTracker.reconnectingHosts(activeSessions: Set(connections.sessions.keys)).isEmpty
+        if let mismatched = selection.mismatched {
+            let hostName = displayNameOnQueue(for: mismatched)
+            let message = isReconnecting
+                ? String(localized: "Reconnecting to paired device…", bundle: .appLocalization)
+                : String(localized: "Waiting for the mirrored device. Input to other devices is paused.", bundle: .appLocalization)
+            return makeStatusOnQueue(
+                isEnabled: true,
+                isReconnecting: isReconnecting,
+                isConnectedToOtherDevice: true,
+                canReconnectPairedHost: canReconnect,
+                connectedDeviceName: hostName,
+                message: message)
+        }
+
+        if let dismissed = selection.dismissed {
+            let hostName = displayNameOnQueue(for: dismissed)
+            let message = String.localizedStringWithFormat(
+                String(localized: "Is “%@” the mirrored device? If so, choose Use This Device.", bundle: .appLocalization),
+                hostName)
+            return makeStatusOnQueue(
+                isEnabled: true,
+                ignoredDeviceName: hostName,
+                canReconnectPairedHost: canReconnect,
+                message: message)
+        }
+
         let message: String
         if isReconnecting {
-            message = String(localized: "Reconnecting to paired iPhone…", bundle: .appLocalization)
+            message = String(localized: "Reconnecting to paired device…", bundle: .appLocalization)
+        } else if canReconnect {
+            message = String(localized: "Waiting for the mirrored device. Try Reconnect.", bundle: .appLocalization)
         } else if let btName = controllerBluetoothName, btName != localName {
             message = String.localizedStringWithFormat(
-                String(localized: "Pair “%@” (or “%@”) in iPhone AssistiveTouch → Bluetooth Devices", bundle: .appLocalization),
+                String(localized: "Pair “%@” (or “%@”) in AssistiveTouch → Bluetooth Devices", bundle: .appLocalization),
                 localName, btName)
         } else {
             message = String.localizedStringWithFormat(
-                String(localized: "Pair “%@” in iPhone AssistiveTouch → Bluetooth Devices", bundle: .appLocalization),
+                String(localized: "Pair “%@” in AssistiveTouch → Bluetooth Devices", bundle: .appLocalization),
                 localName)
         }
         return makeStatusOnQueue(
             isEnabled: true,
             isReconnecting: isReconnecting,
-            canReconnectPairedHost: savedHostID != nil,
+            canReconnectPairedHost: canReconnect,
             message: message)
     }
 

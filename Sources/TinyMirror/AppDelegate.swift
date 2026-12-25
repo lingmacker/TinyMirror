@@ -9,8 +9,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var playback = MediaPlayback(displayLayer: windowController.videoView.displayLayer)
     private let bluetoothControl = BluetoothHIDController()
     private var bluetoothControlRequested = false
+    private var pendingAccessoryPolicy = false
     private var powerObservers: [NSObjectProtocol] = []
     private var clientConnected = false
+    private var mirroredDeviceName: String?
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         windowController.present()
@@ -95,6 +97,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     isEnabled: true,
                     isConnected: false,
                     isReconnecting: hasSaved,
+                    isConnectedToOtherDevice: false,
+                    ignoredDeviceName: nil,
                     pointerReady: false,
                     absolutePointerReady: false,
                     relativePointerReady: false,
@@ -103,15 +107,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     canReconnectPairedHost: hasSaved,
                     advertisedName: self.bluetoothControl.localName,
                     macBluetoothName: nil,
+                    connectedDeviceName: nil,
+                    mirroredDeviceName: self.mirroredDeviceName,
                     message: String(localized: "Starting Bluetooth control…", bundle: .appLocalization)))
                 // macOS bluetoothd classifies LSUIElement/.accessory apps as appState=20
                 // and denies incoming BLE SMP pairing requests ("no one to handle the request",
                 // error 4815). Switching to .regular foreground policy before starting
                 // CoreBluetooth gives appState=10 so BluetoothUIServer displays pairing prompts.
-                NSApp.setActivationPolicy(.regular)
-                NSApp.activate(ignoringOtherApps: true)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                    guard let self, self.bluetoothControlRequested else { return }
+                self.pendingAccessoryPolicy = false
+                if NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        guard let self, self.bluetoothControlRequested else { return }
+                        self.bluetoothControl.start()
+                    }
+                } else {
                     self.bluetoothControl.start()
                 }
             } else {
@@ -119,12 +130,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.windowController.videoView.hidControl = nil
                 self.windowController.videoView.hidStatus = nil
                 self.bluetoothControl.stop()
-                self.windowController.setBluetoothStatus(.disabled(advertisedName: self.bluetoothControl.localName))
-                NSApp.setActivationPolicy(.accessory)
+                self.windowController.setBluetoothStatus(.disabled(
+                    advertisedName: self.bluetoothControl.localName,
+                    mirroredDeviceName: self.mirroredDeviceName))
+                // Do not switch from .regular back to .accessory while the mirror window is
+                // visible: LaunchServices immediately hands focus to the app behind TinyMirror,
+                // pushing a non-floating mirror window out of view. Defer until it hides.
+                if self.windowController.window?.isVisible == true {
+                    self.pendingAccessoryPolicy = true
+                } else {
+                    self.pendingAccessoryPolicy = false
+                    NSApp.setActivationPolicy(.accessory)
+                }
             }
+        }
+        windowController.onWindowDidHide = { [weak self] in
+            self?.applyDeferredAccessoryPolicyIfNeeded()
         }
         windowController.onReconnectBluetooth = { [weak self] in
             self?.bluetoothControl.reconnectPairedHost()
+        }
+        windowController.onForgetBluetoothHost = { [weak self] in
+            self?.bluetoothControl.forgetCurrentHost()
+        }
+        windowController.onUseConnectedBluetoothHost = { [weak self] in
+            self?.bluetoothControl.useConnectedHostForCurrentDevice()
         }
         windowController.onSendHomeButton = { [weak self] in
             self?.bluetoothControl.sendHome()
@@ -154,6 +184,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ]
     }
 
+    private func applyDeferredAccessoryPolicyIfNeeded() {
+        guard pendingAccessoryPolicy, !bluetoothControlRequested else { return }
+        pendingAccessoryPolicy = false
+        NSApp.setActivationPolicy(.accessory)
+    }
+
     private func setAlwaysOnTop(_ on: Bool) {
         Settings.alwaysOnTop = on
         windowController.isAlwaysOnTop = on
@@ -172,6 +208,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func clearMirroringState() {
         windowController.videoView.resetPointer()
         clientConnected = false
+        mirroredDeviceName = nil
+        bluetoothControl.setMirroredDevice(id: nil, name: nil)
         statusBar.setVideoSettingsEnabled(true)
         statusBar.setClient(nil)
         windowController.dismiss()
@@ -242,9 +280,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .connected:
             clientConnected = true
             statusBar.setVideoSettingsEnabled(false)
-        case .clientInfo(_, _, let name):
+        case .clientInfo(let deviceID, _, let name):
             let displayName = name.isEmpty ? "iPhone" : name
             clientConnected = true
+            mirroredDeviceName = displayName
+            bluetoothControl.setMirroredDevice(id: deviceID, name: displayName)
             statusBar.setVideoSettingsEnabled(false)
             statusBar.setClient(displayName)
             windowController.setDeviceName(displayName)

@@ -50,7 +50,7 @@ enum Settings {
         set { defaults.set(newValue, forKey: "alwaysOnTop") }
     }
 
-    /// Last bonded iPhone BLE central identifier used to auto-wake on reconnect.
+    /// Legacy single bonded BLE central identifier kept for migration compatibility.
     static var lastBluetoothHostID: UUID? {
         get { defaults.string(forKey: "lastBluetoothHostID").flatMap(UUID.init(uuidString:)) }
         set {
@@ -58,6 +58,30 @@ enum Settings {
                 defaults.set(newValue.uuidString, forKey: "lastBluetoothHostID")
             } else {
                 defaults.removeObject(forKey: "lastBluetoothHostID")
+            }
+        }
+    }
+
+    /// Bonded BLE central identifiers keyed by AirPlay deviceID.
+    static var bluetoothHostsByDeviceID: [String: UUID] {
+        get {
+            guard let raw = defaults.dictionary(forKey: "bluetoothHostsByDeviceID") as? [String: String] else {
+                return [:]
+            }
+            var result: [String: UUID] = [:]
+            for (deviceID, uuidString) in raw {
+                let key = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !key.isEmpty, let uuid = UUID(uuidString: uuidString) {
+                    result[key] = uuid
+                }
+            }
+            return result
+        }
+        set {
+            if newValue.isEmpty {
+                defaults.removeObject(forKey: "bluetoothHostsByDeviceID")
+            } else {
+                defaults.set(newValue.mapValues(\.uuidString), forKey: "bluetoothHostsByDeviceID")
             }
         }
     }

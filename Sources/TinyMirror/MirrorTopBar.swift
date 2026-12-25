@@ -261,11 +261,12 @@ final class MirrorTopBarView: NSView {
         }
 
         if status.isConnected && status.pointerReady {
+            let toolTipText = status.message ?? String(localized: "Bluetooth control active — click for options", bundle: .appLocalization)
             bluetoothButton.setContent(
                 symbolName: "cursorarrow.click.2",
                 title: String(localized: "Connected", bundle: .appLocalization),
-                accessibilityLabel: String(localized: "Bluetooth control connected", bundle: .appLocalization),
-                toolTip: String(localized: "Bluetooth control active — click to turn off", bundle: .appLocalization))
+                accessibilityLabel: toolTipText,
+                toolTip: toolTipText)
             bluetoothButton.pillStyle = .init(
                 fill: NSColor.systemGreen.withAlphaComponent(0.18),
                 hoverFill: NSColor.systemGreen.withAlphaComponent(0.26),
@@ -277,10 +278,14 @@ final class MirrorTopBarView: NSView {
         }
 
         let title: String
-        if status.isConnected {
-            title = String(localized: "AssistiveTouch", bundle: .appLocalization)
-        } else if status.isReconnecting {
+        if status.isReconnecting {
             title = String(localized: "Reconnecting", bundle: .appLocalization)
+        } else if status.ignoredDeviceName != nil {
+            title = String(localized: "Confirm Device", bundle: .appLocalization)
+        } else if status.isConnectedToOtherDevice {
+            title = String(localized: "Other Device", bundle: .appLocalization)
+        } else if status.isConnected {
+            title = String(localized: "AssistiveTouch", bundle: .appLocalization)
         } else {
             title = String(localized: "Pairing", bundle: .appLocalization)
         }
@@ -300,17 +305,28 @@ final class MirrorTopBarView: NSView {
 }
 
 /// Native popover anchored to the top bar's Bluetooth button showing live status
-/// and step-by-step iPhone AssistiveTouch pairing instructions.
+/// and AssistiveTouch pairing instructions.
 final class BluetoothPairingPopoverController: NSViewController {
     var onReconnect: (() -> Void)?
+    var onForget: (() -> Void)?
+    var onUseConnectedDevice: (() -> Void)?
     var onTurnOff: (() -> Void)?
 
     private let titleField = NSTextField(labelWithString: String(localized: "Connect Bluetooth Control", bundle: .appLocalization))
     private let statusDot = NSView()
     private let statusField = NSTextField(wrappingLabelWithString: "")
+    private let deviceField = NSTextField(wrappingLabelWithString: "")
     private let stepsField = NSTextField(wrappingLabelWithString: "")
     private let reconnectButton = NSButton(
         title: String(localized: "Reconnect", bundle: .appLocalization),
+        target: nil,
+        action: nil)
+    private let useConnectedButton = NSButton(
+        title: String(localized: "Use This Device", bundle: .appLocalization),
+        target: nil,
+        action: nil)
+    private let forgetButton = NSButton(
+        title: String(localized: "Unlink", bundle: .appLocalization),
         target: nil,
         action: nil)
     private let turnOffButton = NSButton(
@@ -343,6 +359,12 @@ final class BluetoothPairingPopoverController: NSViewController {
         statusRow.alignment = .centerY
         statusRow.spacing = 6
 
+        deviceField.font = .systemFont(ofSize: 11.5)
+        deviceField.textColor = .secondaryLabelColor
+        deviceField.maximumNumberOfLines = 0
+        deviceField.lineBreakMode = .byWordWrapping
+        deviceField.isHidden = true
+
         let separator = NSBox()
         separator.boxType = .separator
 
@@ -356,6 +378,17 @@ final class BluetoothPairingPopoverController: NSViewController {
         reconnectButton.target = self
         reconnectButton.action = #selector(handleReconnect)
 
+        useConnectedButton.bezelStyle = .rounded
+        useConnectedButton.controlSize = .small
+        useConnectedButton.target = self
+        useConnectedButton.action = #selector(handleUseConnected)
+
+        forgetButton.toolTip = String(localized: "Remove this device’s TinyMirror link only. Bluetooth stays paired.", bundle: .appLocalization)
+        forgetButton.bezelStyle = .rounded
+        forgetButton.controlSize = .small
+        forgetButton.target = self
+        forgetButton.action = #selector(handleForget)
+
         turnOffButton.bezelStyle = .rounded
         turnOffButton.controlSize = .small
         turnOffButton.target = self
@@ -363,12 +396,12 @@ final class BluetoothPairingPopoverController: NSViewController {
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let actionsRow = NSStackView(views: [reconnectButton, spacer, turnOffButton])
+        let actionsRow = NSStackView(views: [reconnectButton, useConnectedButton, forgetButton, spacer, turnOffButton])
         actionsRow.orientation = .horizontal
         actionsRow.alignment = .centerY
-        actionsRow.spacing = 8
+        actionsRow.spacing = 6
 
-        let stack = NSStackView(views: [titleField, statusRow, separator, stepsField, actionsRow])
+        let stack = NSStackView(views: [titleField, statusRow, deviceField, separator, stepsField, actionsRow])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -376,12 +409,13 @@ final class BluetoothPairingPopoverController: NSViewController {
         root.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            root.widthAnchor.constraint(equalToConstant: 310),
+            root.widthAnchor.constraint(equalToConstant: 330),
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
             statusRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            deviceField.widthAnchor.constraint(equalTo: stack.widthAnchor),
             separator.widthAnchor.constraint(equalTo: stack.widthAnchor),
             stepsField.widthAnchor.constraint(equalTo: stack.widthAnchor),
             actionsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
@@ -392,8 +426,26 @@ final class BluetoothPairingPopoverController: NSViewController {
 
     func update(status: BluetoothHIDStatus) {
         _ = view
+        let isReady = status.isConnected && status.pointerReady
+        titleField.stringValue = isReady
+            ? String(localized: "Bluetooth Control Connected", bundle: .appLocalization)
+            : String(localized: "Connect Bluetooth Control", bundle: .appLocalization)
         statusField.stringValue = status.message ?? String(localized: "Starting Bluetooth control…", bundle: .appLocalization)
-        statusDot.layer?.backgroundColor = (status.isConnected && status.pointerReady ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+        statusDot.layer?.backgroundColor = (isReady ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+
+        var metaLines: [String] = []
+        if let mirrored = status.mirroredDeviceName, !mirrored.isEmpty {
+            metaLines.append(String.localizedStringWithFormat(
+                String(localized: "Mirrored device: %@", bundle: .appLocalization),
+                mirrored))
+        }
+        if let connected = status.connectedDeviceName ?? status.ignoredDeviceName, !connected.isEmpty {
+            metaLines.append(String.localizedStringWithFormat(
+                String(localized: "Bluetooth device: %@", bundle: .appLocalization),
+                connected))
+        }
+        deviceField.stringValue = metaLines.joined(separator: "\n")
+        deviceField.isHidden = metaLines.isEmpty
 
         let deviceLabel: String
         if let btName = status.macBluetoothName, !btName.isEmpty, btName != status.advertisedName {
@@ -406,16 +458,35 @@ final class BluetoothPairingPopoverController: NSViewController {
                 status.advertisedName)
         }
 
-        stepsField.stringValue = String.localizedStringWithFormat(
-            String(localized: "bluetooth_pairing_steps", bundle: .appLocalization),
-            deviceLabel)
+        if isReady {
+            stepsField.stringValue = String(localized: "To switch, start mirroring from another device. Each device keeps its own Bluetooth pairing.", bundle: .appLocalization)
+        } else if status.canReconnectPairedHost {
+            stepsField.stringValue = String.localizedStringWithFormat(
+                String(localized: "Keep Bluetooth and AssistiveTouch on. If needed, select %@ in Bluetooth settings on the mirrored device.", bundle: .appLocalization),
+                deviceLabel)
+        } else {
+            stepsField.stringValue = String.localizedStringWithFormat(
+                String(localized: "bluetooth_pairing_steps", bundle: .appLocalization),
+                deviceLabel)
+        }
+        stepsField.isHidden = status.ignoredDeviceName != nil
 
-        reconnectButton.isHidden = !(status.isEnabled && !status.isConnected && status.canReconnectPairedHost)
+        reconnectButton.isHidden = !status.isEnabled || status.isConnected || !status.canReconnectPairedHost
+        useConnectedButton.isHidden = !status.isEnabled || status.ignoredDeviceName == nil
+        forgetButton.isHidden = !status.isEnabled || !status.canReconnectPairedHost
         turnOffButton.isHidden = !status.isEnabled
     }
 
     @objc private func handleReconnect() {
         onReconnect?()
+    }
+
+    @objc private func handleUseConnected() {
+        onUseConnectedDevice?()
+    }
+
+    @objc private func handleForget() {
+        onForget?()
     }
 
     @objc private func handleTurnOff() {

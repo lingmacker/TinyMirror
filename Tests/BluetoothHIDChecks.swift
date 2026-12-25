@@ -7,8 +7,10 @@ private enum BluetoothHIDChecks {
         checkReportMapsAndPayloads()
         checkControlLayoutAndKeyboard()
         checkConnectionState()
+        checkHostRegistry()
+        checkDeviceSwitching()
         checkReconnectTracker()
-        print("PASS Bluetooth HID reports, coordinate layout, keyboard map, connection state, and reconnect tracker")
+        print("PASS Bluetooth HID reports, coordinate layout, keyboard map, connection state, host registry, and reconnect tracker")
     }
 
     private static func checkReportMapsAndPayloads() {
@@ -103,6 +105,12 @@ private enum BluetoothHIDChecks {
         precondition(release.report.data == Data([0, 3, 0, 3, 0]))
         state.removePending(at: release.index)
 
+        // Excluding a host bound to another device prevents misrouting input.
+        let excludedPick = state.preferredInputHost(excluding: [phone])
+        precondition(excludedPick == watch)
+        let excludedAll = state.preferredInputHost(excluding: [phone, watch])
+        precondition(excludedAll == nil)
+
         // Disconnect invalidates old session token.
         state.unsubscribe(.report(.keyboard), host: phone)
         precondition(state.sessions[phone] == session)
@@ -113,6 +121,112 @@ private enum BluetoothHIDChecks {
         precondition(newSession != session)
         state.enqueue(.report(.absolutePointer), data: Data([0, 5, 0, 5, 0]), host: phone, session: session)
         precondition(state.pending.isEmpty, "Stale session reports must be ignored")
+    }
+
+    private static func checkHostRegistry() {
+        let iphoneAirPlay = "AA:BB:CC:DD:EE:01"
+        let ipadAirPlay = "AA:BB:CC:DD:EE:02"
+        let iphoneBLE = UUID()
+        let ipadBLE = UUID()
+
+        // 1. Legacy single-host UUID must NOT auto-wake when mirroring an unknown iPad,
+        // and an unbound host must NEVER be blocked just because its GAP name is generic ("iPhone"/"iPad").
+        var registry = BluetoothHIDHostRegistry(hostsByDevice: [:], legacyHostID: iphoneBLE)
+        registry.setMirroredDevice(id: ipadAirPlay, name: "M'PAD")
+        registry.setHostName("iPad", for: ipadBLE)
+        precondition(registry.expectedHostID == nil, "Unknown iPad must not wake legacy iPhone UUID")
+
+        var connections = BluetoothHIDConnectionState()
+        connections.subscribe(.report(.absolutePointer), host: ipadBLE)
+        let ipadSelected = registry.selectInputHost(in: connections)
+        precondition(ipadSelected.selected == ipadBLE && ipadSelected.mismatched == nil)
+        precondition(registry.noteInputSubscription(host: ipadBLE, reports: [.absolutePointer]))
+        precondition(registry.hostsByDevice[ipadAirPlay] == ipadBLE)
+        precondition(registry.legacyHostID == iphoneBLE)
+
+        // The old single-host setting has no AirPlay identity. Confirm it once.
+        connections.subscribe(.report(.absolutePointer), host: iphoneBLE)
+        registry.setMirroredDevice(id: iphoneAirPlay, name: "LingMacker")
+        registry.setHostName("iPhone", for: iphoneBLE)
+        let iphoneSelected = registry.selectInputHost(in: connections)
+        precondition(iphoneSelected.selected == nil && iphoneSelected.dismissed == iphoneBLE)
+        precondition(!registry.noteInputSubscription(host: iphoneBLE, reports: [.absolutePointer]))
+        precondition(registry.bindHostToCurrentDevice(iphoneBLE))
+        precondition(registry.hostsByDevice[iphoneAirPlay] == iphoneBLE)
+        precondition(registry.legacyHostID == nil)
+
+        // 3. Switching back to the iPad excludes the already-bound iPhone even if the iPad isn't connected yet.
+        connections.unsubscribe(.report(.absolutePointer), host: ipadBLE)
+        registry.setMirroredDevice(id: ipadAirPlay, name: "M'PAD")
+        precondition(registry.expectedHostID == ipadBLE)
+        let onlyIphoneConnected = registry.selectInputHost(in: connections)
+        precondition(onlyIphoneConnected.selected == nil && onlyIphoneConnected.mismatched == iphoneBLE)
+
+        // A stale action cannot steal the iPhone binding while waiting for the iPad.
+        precondition(!registry.bindHostToCurrentDevice(iphoneBLE))
+        precondition(registry.hostsByDevice[iphoneAirPlay] == iphoneBLE)
+
+        connections.subscribe(.report(.absolutePointer), host: ipadBLE)
+        precondition(registry.forgetCurrentHost(activeHosts: Set(connections.sessions.keys)))
+        precondition(registry.hostsByDevice == [iphoneAirPlay: iphoneBLE])
+        let afterForget = registry.selectInputHost(in: connections)
+        precondition(afterForget.selected == nil && afterForget.dismissed == ipadBLE)
+        precondition(!registry.noteInputSubscription(host: ipadBLE, reports: [.absolutePointer]))
+        precondition(registry.bindHostToCurrentDevice(ipadBLE))
+        precondition(registry.selectInputHost(in: connections).selected == ipadBLE)
+
+        // BLE can arrive before AirPlay; never silently adopt that session on a new mirror.
+        let unknown = UUID()
+        connections.subscribe(.report(.absolutePointer), host: unknown)
+        registry.setMirroredDevice(id: "new", name: "iPad", activeHosts: Set(connections.sessions.keys))
+        precondition(registry.selectInputHost(in: connections).dismissed == unknown)
+        precondition(!registry.noteInputSubscription(host: unknown, reports: [.absolutePointer]))
+        registry.noteHostUnsubscribed(unknown)
+        precondition(registry.noteInputSubscription(host: unknown, reports: [.absolutePointer]))
+    }
+
+    private static func checkDeviceSwitching() {
+        let phone = UUID(), pad = UUID(), other = UUID()
+        var registry = BluetoothHIDHostRegistry()
+        var connections = BluetoothHIDConnectionState()
+        registry.setMirroredDevice(id: "phone", name: "iPhone")
+        connections.subscribe(.report(.absolutePointer), host: phone)
+        precondition(registry.noteInputSubscription(host: phone, reports: [.absolutePointer]))
+
+        registry.setMirroredDevice(id: nil, name: nil)
+        precondition(registry.expectedHostID == nil, "Do not wake the last phone between AirPlay sessions")
+        precondition(registry.selectInputHost(in: connections).selected == nil)
+        registry.setMirroredDevice(id: "pad", name: "iPad")
+        precondition(registry.selectInputHost(in: connections).selected == nil)
+        connections.subscribe(.report(.relativeMouse), host: pad)
+        precondition(registry.noteInputSubscription(host: pad, reports: [.relativeMouse]))
+
+        // A late subscription must not replace a saved binding, even with more reports.
+        connections.subscribe(.report(.absolutePointer), host: other)
+        precondition(!registry.noteInputSubscription(host: other, reports: [.absolutePointer]))
+        let saved = ["phone": phone, "pad": pad]
+        precondition(registry.hostsByDevice == saved)
+        registry = BluetoothHIDHostRegistry(hostsByDevice: registry.hostsByDevice)
+        for id in ["pad", "phone", "pad"] {
+            registry.setMirroredDevice(id: id, name: id)
+            precondition(registry.expectedHostID == saved[id])
+            precondition(registry.selectInputHost(in: connections).selected == saved[id])
+        }
+        connections.unsubscribe(.report(.relativeMouse), host: pad)
+        precondition(registry.selectInputHost(in: connections).selected == nil, "Wait for iPad, never fall through")
+        precondition(registry.expectedHostID == pad)
+        connections.subscribe(.report(.relativeMouse), host: pad)
+        precondition(registry.selectInputHost(in: connections).selected == pad)
+
+        var tracker = BluetoothHIDReconnectTracker()
+        _ = tracker.updateTargets([phone], activeSessions: [], resetExhausted: true)
+        _ = tracker.beginConnecting(phone)
+        tracker.noteSessionEstablished(phone)
+        let cancelled = tracker.updateTargets([pad], activeSessions: [phone], resetExhausted: true)
+        precondition(cancelled == [phone], "Release our old wake connection even if inbound HID stays active")
+        precondition(tracker.connectableHosts(activeSessions: [phone]) == [pad])
+        _ = tracker.updateTargets([phone], activeSessions: [], resetExhausted: true)
+        precondition(tracker.handleTermination(host: phone, hasActiveSession: false) == .retryNow)
     }
 
     private static func checkReconnectTracker() {

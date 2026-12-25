@@ -6,9 +6,40 @@ extension Bundle { static let module = Bundle.main }
 
 @main
 private enum WindowBehaviorChecks {
+    private static func checkBluetoothSwitching() {
+        let phone = UUID(), pad = UUID()
+        let bluetooth = BluetoothHIDController(
+            loadSavedHostsByDevice: { ["phone": phone, "pad": pad] },
+            saveHostsByDevice: { _ in preconditionFailure("Switching must not delete bindings") },
+            loadLegacySavedHost: { nil },
+            saveLegacyHost: { _ in preconditionFailure("Switching must not change legacy pairing") })
+        for id in ["phone", nil, "pad", "phone", "new"] {
+            bluetooth.setMirroredDevice(id: id, name: id)
+            precondition(bluetooth.hasSavedPairedHost == (id == "phone" || id == "pad"))
+        }
+
+        let popover = BluetoothPairingPopoverController()
+        popover.update(status: BluetoothHIDStatus(
+            isEnabled: true, isConnected: false, isReconnecting: true,
+            isConnectedToOtherDevice: true, ignoredDeviceName: nil,
+            pointerReady: false, absolutePointerReady: false, relativePointerReady: false,
+            keyboardReady: false, consumerReady: false, canReconnectPairedHost: true,
+            advertisedName: "TinyMirror", macBluetoothName: nil, connectedDeviceName: "iPhone",
+            mirroredDeviceName: "iPad", message: "Reconnecting"))
+        func buttons(in view: NSView) -> [NSButton] {
+            if let button = view as? NSButton { return [button] }
+            return view.subviews.flatMap { buttons(in: $0) }
+        }
+        let visible = buttons(in: popover.view).filter { !$0.isHidden }.map(\.title)
+        precondition(visible.contains(String(localized: "Reconnect", bundle: .appLocalization)))
+        precondition(!visible.contains(String(localized: "Use This Device", bundle: .appLocalization)))
+        print("PASS switching mirrors preserves both bindings and offers reconnect, not reassignment")
+    }
+
     static func main() {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
+        checkBluetoothSwitching()
         let controller = MirrorWindowController()
         let window = controller.window!
         let hChrome = MirrorFrameView.borderWidth * 2
